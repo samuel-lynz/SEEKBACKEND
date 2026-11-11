@@ -1,0 +1,25 @@
+.env
+.env.*
+!.env.example
+
+# dependencies
+node_modules/
+
+# build output
+/dist
+/build
+/coverage
+
+# virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# logs
+npm-debug.log*
+*.log
+
+# OS files
+.DS_Store
+/bin
