@@ -29,6 +29,7 @@ import (
 	"github.com/samuel-lynz/SEEKBACKEND/internal/payments"
 	"github.com/samuel-lynz/SEEKBACKEND/internal/payments/providers"
 	"github.com/samuel-lynz/SEEKBACKEND/internal/refunds"
+	"github.com/samuel-lynz/SEEKBACKEND/internal/router"
 	"github.com/samuel-lynz/SEEKBACKEND/internal/vendors"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -39,6 +40,34 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestRouterPublicAuthRoutesDoNotRequireToken(t *testing.T) {
+	db := integrationDatabase(t)
+	tokenService, err := auth.NewTokenService("router-public-auth-test-secret-32-bytes", "router-auth-test", time.Hour)
+	if err != nil {
+		t.Fatalf("create token service: %v", err)
+	}
+	tokenService.SetSessionCollection(db.Collection("auth_sessions"))
+
+	handler := router.NewRouter(router.RouterConfig{
+		DB:           db,
+		TokenService: tokenService,
+	})
+
+	registerReq := httptest.NewRequest(http.MethodPost, "/auth/register", strings.NewReader(`{"email":"router-public@example.test","password":"correct horse battery staple"}`))
+	registerResp := httptest.NewRecorder()
+	handler.ServeHTTP(registerResp, registerReq)
+	if registerResp.Code != http.StatusCreated {
+		t.Fatalf("register without token: expected %d, got %d: %s", http.StatusCreated, registerResp.Code, registerResp.Body)
+	}
+
+	meReq := httptest.NewRequest(http.MethodGet, "/me", nil)
+	meResp := httptest.NewRecorder()
+	handler.ServeHTTP(meResp, meReq)
+	if meResp.Code != http.StatusUnauthorized {
+		t.Fatalf("me without token: expected %d, got %d: %s", http.StatusUnauthorized, meResp.Code, meResp.Body)
+	}
 }
 
 func TestMarketplaceWorkflowIntegration(t *testing.T) {
