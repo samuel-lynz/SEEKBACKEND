@@ -10,6 +10,8 @@ import (
 	"github.com/samuel-lynz/SEEKBACKEND/configs"
 	authservices "github.com/samuel-lynz/SEEKBACKEND/internal/auth/services"
 	database "github.com/samuel-lynz/SEEKBACKEND/internal/db"
+	"github.com/samuel-lynz/SEEKBACKEND/internal/notifications"
+	notificationservices "github.com/samuel-lynz/SEEKBACKEND/internal/notifications/services"
 	"github.com/samuel-lynz/SEEKBACKEND/internal/payments/providers"
 	"github.com/samuel-lynz/SEEKBACKEND/internal/router"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -52,14 +54,28 @@ func main() {
 	}
 
 	paystack := providers.NewPaystackProvider(appConfig.PaystackSecretKey)
+	notificationService := notifications.NewNotificationService(
+		appConfig.SMTPHost,
+		appConfig.SMTPPort,
+		appConfig.SMTPSenderEmail,
+		appConfig.SMTPSenderPassword,
+	)
+	notificationBroker := notificationservices.NewClientBroker()
 
 	r := router.NewRouter(router.RouterConfig{
-		DB:                 db,
-		TokenService:       tokenService,
-		PaystackProvider:   paystack,
-		AttributionSecret:  os.Getenv("ATTRIBUTION_SECRET"),
-		PaystackSecretKey:  appConfig.PaystackSecretKey,
-		PaymentCallbackURL: appConfig.PaystackCallbackURL,
+		DB:                  db,
+		TokenService:        tokenService,
+		PaystackProvider:    paystack,
+		NotificationService: notificationService,
+		NotificationBroker:  notificationBroker,
+		AttributionSecret:   os.Getenv("ATTRIBUTION_SECRET"),
+		PaystackSecretKey:   appConfig.PaystackSecretKey,
+		PaymentCallbackURL:  appConfig.PaystackCallbackURL,
+		CloudflareAccountID: appConfig.CloudflareAccountID,
+		R2AccessKeyID:       appConfig.R2AccessKeyID,
+		R2SecretAccessKey:   appConfig.R2SecretAccessKey,
+		R2BucketName:        appConfig.R2BucketName,
+		R2PublicBaseURL:     appConfig.R2PublicBaseURL,
 	})
 
 	slog.Info("starting HTTP server", "port", appConfig.Port)

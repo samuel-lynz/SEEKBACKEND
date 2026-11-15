@@ -3,10 +3,32 @@ package router
 import (
 	"net/http"
 
+	adminhandlers "github.com/samuel-lynz/SEEKBACKEND/internal/admin/handlers"
+	adminrepos "github.com/samuel-lynz/SEEKBACKEND/internal/admin/repositories"
+	adminsvcs "github.com/samuel-lynz/SEEKBACKEND/internal/admin/services"
+	affiliateapi "github.com/samuel-lynz/SEEKBACKEND/internal/affiliates"
+	affiliatehandlers "github.com/samuel-lynz/SEEKBACKEND/internal/affiliates/handlers"
+	affiliaterepos "github.com/samuel-lynz/SEEKBACKEND/internal/affiliates/repositories"
+	affiliatesvcs "github.com/samuel-lynz/SEEKBACKEND/internal/affiliates/services"
+	analyticshandlers "github.com/samuel-lynz/SEEKBACKEND/internal/analytics/handlers"
+	analyticsrepos "github.com/samuel-lynz/SEEKBACKEND/internal/analytics/repositories"
+	analyticssvcs "github.com/samuel-lynz/SEEKBACKEND/internal/analytics/services"
+	"github.com/samuel-lynz/SEEKBACKEND/internal/auth"
 	authhandlers "github.com/samuel-lynz/SEEKBACKEND/internal/auth/handlers"
 	authrepos "github.com/samuel-lynz/SEEKBACKEND/internal/auth/repositories"
 	authservices "github.com/samuel-lynz/SEEKBACKEND/internal/auth/services"
+	cataloghandlers "github.com/samuel-lynz/SEEKBACKEND/internal/catalog/handlers"
+	catalogrepos "github.com/samuel-lynz/SEEKBACKEND/internal/catalog/repositories"
+	catalogsvcs "github.com/samuel-lynz/SEEKBACKEND/internal/catalog/services"
+	checkouthandlers "github.com/samuel-lynz/SEEKBACKEND/internal/checkout/handlers"
+	checkoutrepos "github.com/samuel-lynz/SEEKBACKEND/internal/checkout/repositories"
+	checkoutsvcs "github.com/samuel-lynz/SEEKBACKEND/internal/checkout/services"
+	mediahandlers "github.com/samuel-lynz/SEEKBACKEND/internal/media/handlers"
+	mediarepos "github.com/samuel-lynz/SEEKBACKEND/internal/media/repositories"
+	mediasvcs "github.com/samuel-lynz/SEEKBACKEND/internal/media/services"
 	"github.com/samuel-lynz/SEEKBACKEND/internal/notifications"
+	notificationhandlers "github.com/samuel-lynz/SEEKBACKEND/internal/notifications/handlers"
+	notificationservices "github.com/samuel-lynz/SEEKBACKEND/internal/notifications/services"
 	"github.com/samuel-lynz/SEEKBACKEND/internal/payments/providers"
 
 	// Domain handlers
@@ -50,9 +72,15 @@ type RouterConfig struct {
 	TokenService        *authservices.TokenService
 	PaystackProvider    *providers.PaystackProvider
 	NotificationService *notifications.NotificationService
+	NotificationBroker  *notificationservices.ClientBroker
 	AttributionSecret   string
 	PaystackSecretKey   string
 	PaymentCallbackURL  string
+	CloudflareAccountID string
+	R2AccessKeyID       string
+	R2SecretAccessKey   string
+	R2BucketName        string
+	R2PublicBaseURL     string
 }
 
 func NewRouter(cfg RouterConfig) http.Handler {
@@ -81,6 +109,10 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	productRepo := productrepos.NewProductRepository(cfg.DB)
 	productSvc := productsvcs.NewProductService(productRepo)
 	productH := producthandlers.NewProductHandler(productSvc)
+	catalogRepo := catalogrepos.NewCatalogRepository(cfg.DB)
+	catalogH := cataloghandlers.NewCatalogHandler(catalogsvcs.NewCatalogService(catalogRepo))
+	checkoutRepo := checkoutrepos.NewCheckoutRepository(cfg.DB)
+	checkoutH := checkouthandlers.NewCheckoutHandler(checkoutsvcs.NewCheckoutService(checkoutRepo))
 
 	// 4. Payouts Module
 	payoutRepo := payoutrepos.NewPayoutRepository(cfg.DB)
@@ -106,31 +138,69 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	vendorRepo := vendorrepos.NewVendorRepository(cfg.DB)
 	vendorSvc := vendorsvcs.NewVendorService(vendorRepo)
 	vendorH := vendorhandlers.NewVendorHandler(vendorSvc)
+	adminH := adminhandlers.NewAdminHandler(adminsvcs.NewAdminService(adminrepos.NewAdminRepository(cfg.DB)))
+	affiliateSvc := affiliatesvcs.NewAffiliateService(affiliaterepos.NewAffiliateRepository(cfg.DB), cfg.DB)
+	analyticsH := analyticshandlers.NewAnalyticsHandler(analyticssvcs.NewAnalyticsService(analyticsrepos.NewAnalyticsRepository(cfg.DB)))
+	var presigner *mediasvcs.R2Presigner
+	if cfg.CloudflareAccountID != "" && cfg.R2AccessKeyID != "" && cfg.R2SecretAccessKey != "" {
+		presigner, _ = mediasvcs.NewR2Presigner(cfg.CloudflareAccountID, cfg.R2AccessKeyID, cfg.R2SecretAccessKey)
+	}
+	mediaH := mediahandlers.NewMediaHandler(mediasvcs.NewMediaService(
+		mediarepos.NewMediaRepository(cfg.DB), presigner, cfg.R2BucketName, cfg.R2PublicBaseURL,
+	))
+	broker := cfg.NotificationBroker
+	if broker == nil {
+		broker = notificationservices.NewClientBroker()
+	}
+	notificationH := notificationhandlers.NewNotificationHandler(broker)
 
 	protectedMux := http.NewServeMux()
 	protectedMux.HandleFunc("POST /orders", orderH.HandleCreateOrder(cfg.AttributionSecret))
 	protectedMux.HandleFunc("GET /orders/{id}", orderH.HandleGetOrder())
 	protectedMux.HandleFunc("POST /orders/{id}/cancel", orderH.HandleCancelOrder())
 	protectedMux.HandleFunc("POST /payments/initialize", paymentH.HandleInitializePayment(cfg.PaystackProvider, cfg.NotificationService, cfg.PaymentCallbackURL))
-	protectedMux.HandleFunc("POST /payments/webhooks/{provider}", paymentH.HandleProviderWebhook(cfg.PaystackSecretKey))
-	protectedMux.HandleFunc("GET /products/search", productH.HandleSearchProducts())
+	mux.HandleFunc("POST /payments/webhooks/{provider}", paymentH.HandleProviderWebhook(cfg.PaystackSecretKey))
 	protectedMux.HandleFunc("GET /affiliate/payouts", payoutH.HandleGetPayouts())
 	protectedMux.HandleFunc("POST /affiliate/payouts", payoutH.HandleRequestPayout())
+	protectedMux.HandleFunc("POST /affiliate/products/{id}/promote", affiliatehandlers.HandleActivatePromotion())
+	protectedMux.HandleFunc("GET /affiliate/links", affiliatehandlers.HandleGetAffiliateLinks(affiliateSvc))
+	protectedMux.HandleFunc("GET /affiliate/commissions", affiliatehandlers.HandleGetAffiliateCommissions(affiliateSvc))
+	protectedMux.HandleFunc("GET /affiliate/balance", affiliatehandlers.HandleGetAffiliateBalance(affiliateSvc))
+	protectedMux.HandleFunc("POST /affiliate/products/{id}/apply", affiliatehandlers.HandleApplyProductPromotion(affiliateSvc))
 	protectedMux.HandleFunc("POST /orders/{id}/refund-requests", refundH.HandleRequestRefund())
-	protectedMux.HandleFunc("GET /vendor/settlements", settlementH.HandleGetVendorSettlements())
-	protectedMux.HandleFunc("POST /shipping/calculate", shippingH.HandleCalculateShipping())
+	protectedMux.Handle("GET /vendor/settlements", http.HandlerFunc(auth.RequireCapability("vendor:manage", settlementH.HandleGetVendorSettlements())))
 	protectedMux.HandleFunc("POST /vendors", vendorH.HandleCreateVendor())
 	protectedMux.HandleFunc("GET /vendors/me", vendorH.HandleGetMyVendor())
-	protectedMux.HandleFunc("GET /vendor/orders", vendorH.HandleGetVendorOrders())
-	protectedMux.HandleFunc("POST /vendor/orders/{id}/fulfilment", vendorH.HandleVendorFulfilment())
-	protectedMux.HandleFunc("PATCH /vendor/products/{id}", vendorH.HandleUpdateVendorProduct())
-	protectedMux.HandleFunc("POST /vendor/products/{id}/publish", vendorH.HandlePublishProduct())
-	protectedMux.HandleFunc("GET /products", vendorH.HandleBrowseProducts())
+	protectedMux.Handle("GET /vendor/orders", http.HandlerFunc(auth.RequireCapability("vendor:manage", vendorH.HandleGetVendorOrders())))
+	protectedMux.Handle("POST /vendor/orders/{id}/fulfilment", http.HandlerFunc(auth.RequireCapability("vendor:manage", vendorH.HandleVendorFulfilment())))
+	protectedMux.Handle("POST /vendor/products", http.HandlerFunc(auth.RequireCapability("vendor:manage", catalogH.HandleCreateProduct())))
+	protectedMux.Handle("PATCH /vendor/products/{id}", http.HandlerFunc(auth.RequireCapability("vendor:manage", vendorH.HandleUpdateVendorProduct())))
+	protectedMux.Handle("POST /vendor/products/{id}/publish", http.HandlerFunc(auth.RequireCapability("vendor:manage", vendorH.HandlePublishProduct())))
+	protectedMux.Handle("GET /vendor/analytics/summary", http.HandlerFunc(auth.RequireCapability("vendor:read", analyticsH.HandleVendorAnalyticsSummary())))
+	protectedMux.Handle("POST /admin/vendors/{id}/verify", http.HandlerFunc(auth.RequireCapability("vendor:verify", adminH.HandleVerifyVendor())))
+	protectedMux.Handle("POST /admin/products/{id}/moderate", http.HandlerFunc(auth.RequireCapability("product:moderate", adminH.HandleModerateProduct())))
+	protectedMux.Handle("GET /admin/reconciliation/exceptions", http.HandlerFunc(auth.RequireCapability("reconciliation:resolve", adminH.HandleGetReconciliationExceptions())))
+	protectedMux.Handle("POST /admin/reconciliation/{id}/resolve", http.HandlerFunc(auth.RequireCapability("reconciliation:resolve", adminH.HandleResolveReconciliationException())))
+	protectedMux.Handle("GET /admin/analytics/overview", http.HandlerFunc(auth.RequireCapability("admin:super", analyticsH.HandleAdminOverviewAnalytics())))
+	protectedMux.Handle("POST /admin/affiliate-products/{id}/approve", http.HandlerFunc(auth.RequireCapability("admin:super", affiliatehandlers.HandleApprovePromotion(affiliateSvc))))
+	protectedMux.HandleFunc("POST /assets/presign", mediaH.HandleGeneratePresignURL())
+	protectedMux.HandleFunc("GET /events/stream", notificationH.HandleSSEStream())
+	mux.HandleFunc("GET /products", vendorH.HandleBrowseProducts())
+	mux.HandleFunc("GET /products/search", productH.HandleSearchProducts())
+	mux.HandleFunc("GET /affiliate/products", affiliatehandlers.HandleGetAffiliateProducts(affiliateSvc))
+	mux.HandleFunc("GET /r/{referral_code}", affiliateapi.HandleReferralRedirect(cfg.DB, cfg.AttributionSecret))
+	mux.HandleFunc("POST /checkout/quote", checkoutH.HandleCheckoutQuote())
+	mux.HandleFunc("POST /shipping/calculate", shippingH.HandleCalculateShipping())
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
 
 	if cfg.DB != nil && cfg.TokenService != nil {
 		cfg.TokenService.SetSessionCollection(cfg.DB.Collection("auth_sessions"))
-		protectedMux.Handle("POST /auth/logout", cfg.TokenService.Middleware(authhandlers.NewAuthHandler(authservices.NewAuthService(authrepos.NewAuthRepository(cfg.DB), cfg.TokenService)).HandleLogout()))
-		protectedMux.Handle("GET /me", cfg.TokenService.Middleware(authhandlers.NewAuthHandler(authservices.NewAuthService(authrepos.NewAuthRepository(cfg.DB), cfg.TokenService)).HandleGetMe()))
+		protectedMux.HandleFunc("POST /auth/logout", authhandlers.NewAuthHandler(authservices.NewAuthService(authrepos.NewAuthRepository(cfg.DB), cfg.TokenService)).HandleLogout())
+		protectedMux.HandleFunc("GET /me", authhandlers.NewAuthHandler(authservices.NewAuthService(authrepos.NewAuthRepository(cfg.DB), cfg.TokenService)).HandleGetMe())
 		mux.Handle("/", cfg.TokenService.Middleware(protectedMux))
 		return mux
 	}
