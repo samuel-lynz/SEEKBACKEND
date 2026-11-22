@@ -163,7 +163,21 @@ func (s *PaymentService) ProcessPaystackWebhook(ctx context.Context, body []byte
 	}
 	defer session.EndSession(ctx)
 
-	_, err = session.WithTransaction(ctx, func(sessionCtx mongo.SessionContext) (any, error) {
+	transactionResult, err := session.WithTransaction(ctx, func(sessionCtx mongo.SessionContext) (any, error) {
+		if payload.Event == "charge.success" {
+			if payload.Data.Reference == "" || payload.Data.Amount <= 0 || payload.Data.Currency != "GHS" || payload.Data.Status != "success" {
+				return nil, ErrInvalidPaymentEvent
+			}
+
+			attempt, err := s.repo.FindPaymentAttemptByReference(ctx, sessionCtx, payload.Data.Reference, "paystack")
+			if err != nil {
+				return nil, err
+			}
+			if attempt.State == "succeeded" {
+				return "duplicate_acknowledged", nil
+			}
+		}
+
 		if err := s.repo.InsertPaymentEvent(ctx, sessionCtx, eventPayload); err != nil {
 			return nil, err
 		}
@@ -178,6 +192,12 @@ func (s *PaymentService) ProcessPaystackWebhook(ctx context.Context, body []byte
 		if err != nil {
 			return nil, err
 		}
+		if attempt.State == "succeeded" {
+			return "duplicate_acknowledged", nil
+		}
+		if attempt.State != "initialized" {
+			return nil, ErrOrderPaymentState
+		}
 		if attempt.AmountMinor != payload.Data.Amount || attempt.Currency != payload.Data.Currency {
 			return nil, ErrInvalidPaymentEvent
 		}
@@ -186,6 +206,9 @@ func (s *PaymentService) ProcessPaystackWebhook(ctx context.Context, body []byte
 		if err != nil {
 			return nil, err
 		}
+		if allocation.Status == "captured" {
+			return "duplicate_acknowledged", nil
+		}
 		if allocation.TotalMinor != payload.Data.Amount || allocation.Currency != payload.Data.Currency || allocation.SnapshotHash == "" {
 			return nil, ErrInvalidPaymentEvent
 		}
@@ -193,6 +216,9 @@ func (s *PaymentService) ProcessPaystackWebhook(ctx context.Context, body []byte
 		order, err := s.repo.FindOrderForWebhookCapture(ctx, sessionCtx, attempt.OrderID, payload.Data.Amount, payload.Data.Currency)
 		if err != nil {
 			return nil, err
+		}
+		if order.PaymentState == "paid" {
+			return "duplicate_acknowledged", nil
 		}
 
 		affiliateCommissionRecords := make([]any, 0)
@@ -233,10 +259,22 @@ func (s *PaymentService) ProcessPaystackWebhook(ctx context.Context, body []byte
 		}
 
 		if err := s.repo.InsertAffiliateCommissions(ctx, sessionCtx, affiliateCommissionRecords); err != nil {
+			if mongo.IsDuplicateKeyError(err) {
+				return "duplicate_acknowledged", nil
+			}
 			return nil, err
 		}
 
 		if err := s.repo.CaptureOrderAndAttempt(ctx, sessionCtx, attempt.OrderID, payload.Data.Reference, payload.Data.Amount, payload.Data.Currency, time.Now().UTC()); err != nil {
+			if mongo.IsDuplicateKeyError(err) || errors.Is(err, mongo.ErrNoDocuments) {
+				var currentAttempt struct {
+					State string `bson:"state"`
+				}
+				_ = s.db.Collection("payment_attempts").FindOne(sessionCtx, bson.M{"reference": payload.Data.Reference, "provider": "paystack"}).Decode(&currentAttempt)
+				if currentAttempt.State == "succeeded" {
+					return "duplicate_acknowledged", nil
+				}
+			}
 			return nil, ErrOrderPaymentState
 		}
 
@@ -248,6 +286,9 @@ func (s *PaymentService) ProcessPaystackWebhook(ctx context.Context, body []byte
 	}
 	if err != nil {
 		return "", err
+	}
+	if status, ok := transactionResult.(string); ok && status == "duplicate_acknowledged" {
+		return status, nil
 	}
 
 	return "processed", nil

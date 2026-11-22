@@ -47,5 +47,26 @@ func EnsureCriticalIndexes(ctx context.Context, db *mongo.Database) error {
 		return fmt.Errorf("failed to create payment events webhook index: %w", err)
 	}
 
+	// 4. Payment provider reference uniqueness (Prevents multiple attempts using the same provider reference)
+	_, err = db.Collection("payment_attempts").Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "provider", Value: 1},
+			{Key: "reference", Value: 1},
+		},
+		Options: options.Index().SetUnique(true).SetName("provider_payment_reference_unique"),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create payment attempt reference index: %w", err)
+	}
+
+	// 5. Ledger entry idempotency (Prevents duplicate balanced entries for the same payment reference)
+	_, err = db.Collection("ledger_transactions").Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "idempotency_key", Value: 1}},
+		Options: options.Index().SetUnique(true).SetName("ledger_transaction_idempotency_unique"),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create ledger transaction idempotency index: %w", err)
+	}
+
 	return nil
 }

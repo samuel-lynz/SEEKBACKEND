@@ -55,11 +55,13 @@ func (r *PaymentRepository) FindPaymentAttemptByReference(ctx context.Context, s
 	OrderID     string `bson:"order_id"`
 	AmountMinor int64  `bson:"amount_minor"`
 	Currency    string `bson:"currency"`
+	State       string `bson:"state"`
 }, error) {
 	var attempt struct {
 		OrderID     string `bson:"order_id"`
 		AmountMinor int64  `bson:"amount_minor"`
 		Currency    string `bson:"currency"`
+		State       string `bson:"state"`
 	}
 	err := r.db.Collection("payment_attempts").FindOne(sessionCtx, bson.M{
 		"reference": reference,
@@ -73,7 +75,7 @@ func (r *PaymentRepository) FindLedgerAllocationForCapture(ctx context.Context, 
 	err := r.db.Collection("ledger_allocations").FindOne(sessionCtx, bson.M{
 		"_id":               orderID,
 		"payment_reference": reference,
-		"status":            "pending_payment",
+		"status":            bson.M{"$in": bson.A{"pending_payment", "captured"}},
 	}).Decode(&allocation)
 	return allocation, err
 }
@@ -84,8 +86,7 @@ func (r *PaymentRepository) FindOrderForWebhookCapture(ctx context.Context, sess
 		"_id":                orderID,
 		"total_amount_minor": amountMinor,
 		"currency":           currency,
-		"payment_state":      "pending",
-		"order_state":        "pending",
+		"payment_state":      bson.M{"$in": bson.A{"pending", "paid"}},
 	}).Decode(&order)
 	return order, err
 }
@@ -111,12 +112,28 @@ func (r *PaymentRepository) InsertAffiliateCommissions(ctx context.Context, sess
 }
 
 func (r *PaymentRepository) CaptureOrderAndAttempt(ctx context.Context, sessionCtx mongo.SessionContext, orderID string, reference string, amountMinor int64, currency string, now time.Time) error {
+	var attempt struct {
+		State string `bson:"state"`
+	}
+	attemptErr := r.db.Collection("payment_attempts").FindOne(sessionCtx, bson.M{
+		"reference": reference,
+		"provider":  "paystack",
+	}).Decode(&attempt)
+	if attemptErr == nil && attempt.State == "succeeded" {
+		return nil
+	}
+	if attemptErr != nil {
+		return attemptErr
+	}
+	if attempt.State != "initialized" {
+		return mongo.ErrNoDocuments
+	}
+
 	orderResult, err := r.db.Collection("orders").UpdateOne(sessionCtx, bson.M{
 		"_id":                orderID,
 		"total_amount_minor": amountMinor,
 		"currency":           currency,
 		"payment_state":      "pending",
-		"order_state":        "pending",
 	}, bson.M{"$set": bson.M{
 		"payment_state": "paid",
 		"order_state":   "confirmed",
@@ -125,8 +142,17 @@ func (r *PaymentRepository) CaptureOrderAndAttempt(ctx context.Context, sessionC
 	if err != nil {
 		return err
 	}
-	if orderResult.MatchedCount != 1 {
-		return mongo.ErrNoDocuments
+	if orderResult.MatchedCount == 0 {
+		var existingOrder ordermodels.Order
+		findErr := r.db.Collection("orders").FindOne(sessionCtx, bson.M{
+			"_id":                orderID,
+			"total_amount_minor": amountMinor,
+			"currency":           currency,
+			"payment_state":      "paid",
+		}).Decode(&existingOrder)
+		if findErr != nil {
+			return findErr
+		}
 	}
 
 	if _, err := r.db.Collection("vendor_orders").UpdateMany(sessionCtx,
@@ -138,13 +164,20 @@ func (r *PaymentRepository) CaptureOrderAndAttempt(ctx context.Context, sessionC
 
 	attemptResult, err := r.db.Collection("payment_attempts").UpdateOne(sessionCtx, bson.M{
 		"reference": reference,
+		"provider":  "paystack",
 		"state":     "initialized",
 	}, bson.M{"$set": bson.M{"state": "succeeded", "updated_at": now}})
 	if err != nil {
 		return err
 	}
 	if attemptResult.MatchedCount != 1 {
-		return mongo.ErrNoDocuments
+		var succeededAttempt struct {
+			State string `bson:"state"`
+		}
+		checkErr := r.db.Collection("payment_attempts").FindOne(sessionCtx, bson.M{"reference": reference, "provider": "paystack"}).Decode(&succeededAttempt)
+		if checkErr != nil || succeededAttempt.State != "succeeded" {
+			return mongo.ErrNoDocuments
+		}
 	}
 
 	allocationResult, err := r.db.Collection("ledger_allocations").UpdateOne(sessionCtx, bson.M{
@@ -155,8 +188,16 @@ func (r *PaymentRepository) CaptureOrderAndAttempt(ctx context.Context, sessionC
 	if err != nil {
 		return err
 	}
-	if allocationResult.MatchedCount != 1 {
-		return mongo.ErrNoDocuments
+	if allocationResult.MatchedCount == 0 {
+		var allocation ledgermodels.OrderAllocation
+		checkErr := r.db.Collection("ledger_allocations").FindOne(sessionCtx, bson.M{
+			"_id":               orderID,
+			"payment_reference": reference,
+			"status":            "captured",
+		}).Decode(&allocation)
+		if checkErr != nil {
+			return checkErr
+		}
 	}
 
 	return nil
