@@ -5,13 +5,11 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 	"time"
 
-	"github.com/samuel-lynz/SEEKBACKEND/configs"
-	authservices "github.com/samuel-lynz/SEEKBACKEND/internal/auth/services"
-	database "github.com/samuel-lynz/SEEKBACKEND/internal/db"
-	"github.com/samuel-lynz/SEEKBACKEND/internal/notifications"
-	notificationservices "github.com/samuel-lynz/SEEKBACKEND/internal/notifications/services"
 	"github.com/samuel-lynz/SEEKBACKEND/internal/payments/providers"
 	"github.com/samuel-lynz/SEEKBACKEND/internal/router"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -19,67 +17,114 @@ import (
 )
 
 func main() {
-	appConfig, err := configs.LoadConfig()
-	if err != nil {
-		slog.Error("failed to load configuration", "error", err)
-		return
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	mongoURI := os.Getenv("MONGODB_URI")
+	if mongoURI == "" {
+		slog.Error("MONGODB_URI environment variable is required")
+		os.Exit(1)
+	}
+
+	dbName := os.Getenv("MONGO_DB_NAME")
+	if dbName == "" {
+		dbName = "KoomboDB"
+	}
+
+	frontendOrigin := os.Getenv("FRONTEND_ORIGIN") // e.g., "https://your-frontend.vercel.app"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(appConfig.MongoDBURI))
+	client, err := mongo.Connect(ctx, options.Client().ApplyURI(mongoURI))
 	if err != nil {
-		slog.Error("failed to connect to mongo", "error", err)
-		return
+		slog.Error("failed to connect to MongoDB", "error", err)
+		os.Exit(1)
 	}
-	defer client.Disconnect(context.Background())
+	defer func() {
+		disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer disconnectCancel()
+		_ = client.Disconnect(disconnectCtx)
+	}()
 
-	db := client.Database(appConfig.DBName)
-
-	// Ensure database-level unique index constraints
-	if err := database.EnsureCriticalIndexes(ctx, db); err != nil {
-		slog.Error("failed to ensure critical indexes", "error", err)
-		return
-	}
-
-	tokenService, err := authservices.NewTokenService(
-		appConfig.JWTSecret,
-		appConfig.JWTIssuer,
-		appConfig.JWTAccessTokenTTL,
-	)
-	if err != nil {
-		slog.Error("failed to configure authentication", "error", err)
-		return
+	if err := client.Ping(ctx, nil); err != nil {
+		slog.Error("failed to ping MongoDB", "error", err)
+		os.Exit(1)
 	}
 
-	paystack := providers.NewPaystackProvider(appConfig.PaystackSecretKey)
-	notificationService := notifications.NewNotificationService(
-		appConfig.SMTPHost,
-		appConfig.SMTPPort,
-		appConfig.SMTPSenderEmail,
-		appConfig.SMTPSenderPassword,
-	)
-	notificationBroker := notificationservices.NewClientBroker()
+	db := client.Database(dbName)
 
-	r := router.NewRouter(router.RouterConfig{
-		DB:                  db,
-		TokenService:        tokenService,
-		PaystackProvider:    paystack,
-		NotificationService: notificationService,
-		NotificationBroker:  notificationBroker,
-		AttributionSecret:   os.Getenv("ATTRIBUTION_SECRET"),
-		PaystackSecretKey:   appConfig.PaystackSecretKey,
-		PaymentCallbackURL:  appConfig.PaystackCallbackURL,
-		CloudflareAccountID: appConfig.CloudflareAccountID,
-		R2AccessKeyID:       appConfig.R2AccessKeyID,
-		R2SecretAccessKey:   appConfig.R2SecretAccessKey,
-		R2BucketName:        appConfig.R2BucketName,
-		R2PublicBaseURL:     appConfig.R2PublicBaseURL,
+	paystack := providers.NewPaystackProvider(os.Getenv("PAYSTACK_SECRET_KEY"))
+
+	apiHandler := router.NewRouter(router.RouterConfig{
+		DB:                 db,
+		PaystackProvider:   paystack,
+		AttributionSecret:  os.Getenv("ATTRIBUTION_SECRET"),
+		PaystackSecretKey:  os.Getenv("PAYSTACK_SECRET_KEY"),
+		PaymentCallbackURL: os.Getenv("PAYMENT_CALLBACK_URL"),
 	})
 
-	slog.Info("starting HTTP server", "port", appConfig.Port)
-	if err := http.ListenAndServe(":"+appConfig.Port, r); err != nil {
-		slog.Error("server terminated", "error", err)
+	wrappedHandler := withCORS(apiHandler, frontendOrigin)
+
+	srv := &http.Server{
+		Addr:              "0.0.0.0:" + port,
+		Handler:           wrappedHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
+
+	go func() {
+		slog.Info("starting HTTP server", "addr", srv.Addr, "db", dbName)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("HTTP server error", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	slog.Info("shutting down server gracefully")
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Error("server forced to shutdown", "error", err)
+	}
+}
+
+func withCORS(next http.Handler, allowedOrigin string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+
+		// Allow configured origin, or localhost during local dev if allowedOrigin is empty
+		if allowedOrigin != "" {
+			for _, allowed := range strings.Split(allowedOrigin, ",") {
+				if strings.TrimSpace(allowed) == origin {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Vary", "Origin")
+					break
+				}
+			}
+		} else if strings.HasPrefix(origin, "http://localhost:") || strings.HasPrefix(origin, "http://127.0.0.1:") {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
+
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Idempotency-Key, X-Paystack-Signature")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Max-Age", "86400")
+
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
