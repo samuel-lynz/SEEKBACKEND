@@ -192,6 +192,11 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	mux.HandleFunc("GET /r/{referral_code}", affiliateapi.HandleReferralRedirect(cfg.DB, cfg.AttributionSecret))
 	mux.HandleFunc("POST /checkout/quote", checkoutH.HandleCheckoutQuote())
 	mux.HandleFunc("POST /shipping/calculate", shippingH.HandleCalculateShipping())
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok","service":"SEEK Backend"}`))
+	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)

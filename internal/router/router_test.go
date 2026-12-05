@@ -40,6 +40,18 @@ func TestRouterAccessBoundaries(t *testing.T) {
 		}
 	})
 
+	t.Run("service root is public", func(t *testing.T) {
+		request := httptest.NewRequest(http.MethodGet, "/", nil)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("root returned %d, want OK: %s", response.Code, response.Body)
+		}
+		if contentType := response.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "application/json") {
+			t.Fatalf("root content type = %q, want application/json", contentType)
+		}
+	})
+
 	t.Run("unknown route is a JSON not found", func(t *testing.T) {
 		request := httptest.NewRequest(http.MethodGet, "/not-a-route", nil)
 		response := httptest.NewRecorder()
