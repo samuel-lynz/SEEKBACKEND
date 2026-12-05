@@ -1,6 +1,7 @@
 package router
 
 import (
+	"encoding/json"
 	"net/http"
 
 	adminhandlers "github.com/samuel-lynz/SEEKBACKEND/internal/admin/handlers"
@@ -201,20 +202,37 @@ func NewRouter(cfg RouterConfig) http.Handler {
 		cfg.TokenService.SetSessionCollection(cfg.DB.Collection("auth_sessions"))
 		protectedMux.HandleFunc("POST /auth/logout", authhandlers.NewAuthHandler(authservices.NewAuthService(authrepos.NewAuthRepository(cfg.DB), cfg.TokenService)).HandleLogout())
 		protectedMux.HandleFunc("GET /me", authhandlers.NewAuthHandler(authservices.NewAuthService(authrepos.NewAuthRepository(cfg.DB), cfg.TokenService)).HandleGetMe())
-		mux.Handle("/", cfg.TokenService.Middleware(protectedMux))
+		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler, pattern := protectedMux.Handler(r)
+			if pattern == "" {
+				writeNotFound(w)
+				return
+			}
+			cfg.TokenService.Middleware(handler).ServeHTTP(w, r)
+		}))
 		return mux
 	}
 
-	if cfg.DB != nil {
-		mux.Handle("POST /auth/logout", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, `{"error":"authentication is not configured"}`, http.StatusServiceUnavailable)
-		}))
-		mux.Handle("GET /me", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, `{"error":"authentication is not configured"}`, http.StatusServiceUnavailable)
-		}))
-	}
+	mux.Handle("POST /auth/logout", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeNotImplemented(w, "logout is unavailable because authentication is not configured")
+	}))
+	mux.Handle("GET /me", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeNotImplemented(w, "current-user endpoint is unavailable because authentication is not configured")
+	}))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, `{"error":"authentication is not configured"}`, http.StatusServiceUnavailable)
+		writeNotFound(w)
 	}))
 	return mux
+}
+
+func writeNotFound(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotFound)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": "route not found"})
+}
+
+func writeNotImplemented(w http.ResponseWriter, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotImplemented)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
 }

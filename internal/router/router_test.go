@@ -40,6 +40,18 @@ func TestRouterAccessBoundaries(t *testing.T) {
 		}
 	})
 
+	t.Run("unknown route is a JSON not found", func(t *testing.T) {
+		request := httptest.NewRequest(http.MethodGet, "/not-a-route", nil)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("unknown route returned %d, want not found: %s", response.Code, response.Body)
+		}
+		if contentType := response.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "application/json") {
+			t.Fatalf("unknown route content type = %q, want application/json", contentType)
+		}
+	})
+
 	t.Run("vendor capability is enforced", func(t *testing.T) {
 		request := httptest.NewRequest(http.MethodGet, "/vendor/analytics/summary", nil)
 		request.Header.Set("Authorization", "Bearer "+token)
@@ -65,6 +77,27 @@ func TestRouterAccessBoundaries(t *testing.T) {
 		handler.ServeHTTP(response, request)
 		if response.Code != http.StatusBadRequest {
 			t.Fatalf("unauthenticated shipping request returned %d, want payload validation: %s", response.Code, response.Body)
+		}
+	})
+
+	t.Run("auth endpoints report unavailable when auth is not configured", func(t *testing.T) {
+		unconfiguredHandler := NewRouter(RouterConfig{})
+		for _, endpoint := range []struct {
+			method string
+			path   string
+		}{
+			{method: http.MethodPost, path: "/auth/logout"},
+			{method: http.MethodGet, path: "/me"},
+		} {
+			request := httptest.NewRequest(endpoint.method, endpoint.path, nil)
+			response := httptest.NewRecorder()
+			unconfiguredHandler.ServeHTTP(response, request)
+			if response.Code != http.StatusNotImplemented {
+				t.Errorf("%s %s returned %d, want not implemented: %s", endpoint.method, endpoint.path, response.Code, response.Body)
+			}
+			if contentType := response.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "application/json") {
+				t.Errorf("%s %s content type = %q, want application/json", endpoint.method, endpoint.path, contentType)
+			}
 		}
 	})
 }

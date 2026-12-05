@@ -3,4 +3,4 @@ services:
     name: KoomboBackend
     runtime: go
     buildCommand: go build -tags netgo -ldflags "-s -w" -o bin/server ./cmd/api
-    startCommand: ./bin/server
+    startCommand: ./bin/server 
